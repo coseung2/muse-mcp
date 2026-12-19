@@ -1,0 +1,8 @@
+state/
+logs/
+__pycache__/
+*.pyc
+chrome-profile/
+local-market/
+.env
+*.pid
