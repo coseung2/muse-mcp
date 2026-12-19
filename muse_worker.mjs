@@ -1,9 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
+import { spawn } from 'node:child_process';
 import { MuseClient, loadMuseConfig } from './muse_client.mjs';
 
-const STATE_DIR = process.env.MUSE_MCP_STATE_DIR || path.join(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), 'state');
+const BASE_DIR = path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'));
+const STATE_DIR = process.env.MUSE_MCP_STATE_DIR || path.join(BASE_DIR, 'state');
+const REFRESH_SCRIPT = path.join(BASE_DIR, 'refresh_token_dedicated.mjs');
+const TOKEN_MAX_AGE_MS = Math.max(1, Number(process.env.MUSE_TOKEN_MAX_AGE_MIN || 20)) * 60 * 1000;
 const CAPS = ['hotel_results', 'chat_cancel', 'delta_stream', 'custom_reactions', 'custom_reactions_facebook_thumbs_up_v1', 'voice_reply_captions', 'voice_user_live_transcript'];
 
 let client = null;
@@ -11,6 +15,7 @@ let subPromise = null;
 let subStreamId = null;
 let lastError = null;
 let tokenMtime = 0;
+let refreshPromise = null;
 const cache = {
   records: [],
   agentStatus: null,
@@ -32,6 +37,37 @@ function applyRecord(rec) {
   else if (ev === 'model_lock.updated') cache.modelLock = p;
 }
 
+function refreshTokens(reason) {
+  if (refreshPromise) return refreshPromise;
+  refreshPromise = new Promise((resolve) => {
+    let out = '';
+    let err = '';
+    const child = spawn(process.execPath, [REFRESH_SCRIPT], { cwd: BASE_DIR, windowsHide: true, env: { ...process.env } });
+    const timer = setTimeout(() => {
+      try { child.kill(); } catch {}
+      logErr('token refresh timeout', reason);
+    }, 45000);
+    child.stdout.on('data', (d) => { out += d.toString(); if (out.length > 4000) out = out.slice(-4000); });
+    child.stderr.on('data', (d) => { err += d.toString(); if (err.length > 4000) err = err.slice(-4000); });
+    child.on('error', (e) => {
+      clearTimeout(timer);
+      logErr('token refresh spawn error', reason, e.message);
+      refreshPromise = null;
+      resolve(false);
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      const ok = code === 0 && /REFRESHED/.test(out);
+      const last = out.trim().split(/\r?\n/).filter(Boolean).slice(-1)[0] || '';
+      logErr('token refresh', reason, 'exit=' + code, ok ? 'ok' : 'failed', last.slice(0, 220));
+      if (err.trim()) logErr('token refresh stderr', err.trim().slice(-300));
+      refreshPromise = null;
+      resolve(ok);
+    });
+  });
+  return refreshPromise;
+}
+
 async function ensureConnected() {
   const tokenPath = path.join(STATE_DIR, 'muse_token.json');
   let mtime = 0;
@@ -43,9 +79,25 @@ async function ensureConnected() {
   }
   if (client && !client.closed) return client;
   lastError = null;
-  const cfg = loadMuseConfig(STATE_DIR);
-  const c = new MuseClient(cfg);
-  await c.connect();
+
+  // If the scheduled refresh missed or the gateway token went stale, refresh once first.
+  if (!client && mtime && Date.now() - mtime > TOKEN_MAX_AGE_MS) {
+    if (await refreshTokens('stale')) {
+      try { mtime = fs.statSync(tokenPath).mtimeMs; } catch {}
+    }
+  }
+
+  let c = new MuseClient(loadMuseConfig(STATE_DIR));
+  try {
+    await c.connect();
+  } catch (e) {
+    // Opening the WebSocket failed before any request was sent: safe to refresh and retry once.
+    logErr('connect failed', e.message, '- refreshing token');
+    if (!(await refreshTokens('connect'))) throw e;
+    try { mtime = fs.statSync(tokenPath).mtimeMs; } catch {}
+    c = new MuseClient(loadMuseConfig(STATE_DIR));
+    await c.connect();
+  }
   client = c;
   tokenMtime = mtime;
   subPromise = null;

@@ -103,6 +103,7 @@ python .\muse_server.py --http
 | `MUSE_MCP_BEARER_TOKEN` | (없음) | `Authorization: Bearer` 검증 토큰. 비어 있으면 `MUSE_MCP_PATH`가 `/mcp-<토큰>`일 때 경로 뒷부분을 사용 |
 | `MUSE_MCP_STATE_DIR` | `<프로젝트>/state` | `muse_session.json`, `muse_token.json`, `mcp_token.txt` 위치 |
 | `MUSE_MCP_NODE` | `node` | Node 실행 파일 경로 |
+| `MUSE_TOKEN_MAX_AGE_MIN` | `20` | 워커가 토큰을 stale로 보고 선제 갱신하는 기준(분) |
 
 > 참고: FastMCP가 `127.0.0.1` 바인딩 시 로컬 host 헤더만 허용해 공개 Tunnel의 Host로 요청하면
 > `421 Misdirected Request`가 날 수 있습니다. Tunnel 뒤에서 쓸 때는 `MUSE_MCP_HOST=0.0.0.0`으로
@@ -182,8 +183,10 @@ Streamable HTTP 응답은 `text/event-stream`(SSE)이며 `data: {...}` 줄에 JS
 
 ## 토큰 자동 갱신
 
-Muse 게이트웨이 토큰은 수명이 짧습니다(관측상 약 20시간). `state/muse_token.json`은
-3시간마다 갱신하고, 워커는 파일 mtime이 바뀌면 다음 요청에서 새 토큰으로 재연결합니다.
+Muse 게이트웨이 토큰은 수명이 짧습니다(수십 분 내 만료될 수 있음). `state/muse_token.json`은
+10분마다 갱신하고, 워커는 파일 mtime이 바뀌면 다음 요청에서 새 토큰으로 재연결합니다.
+워커는 토큰이 20분 이상 지났거나 WebSocket 연결에 실패하면 갱신 스크립트를 한 번 자동 실행해
+새 토큰으로 재연결합니다(`MUSE_TOKEN_MAX_AGE_MIN`으로 stale 기준 조정, 기본 20분).
 
 ### 전용 Chrome 프로필 (권장)
 
@@ -193,7 +196,7 @@ Muse 게이트웨이 토큰은 수명이 짧습니다(관측상 약 20시간). `
    - headless Chrome이 `chrome-profile/`을 열어 `/api/session?vm_state=live` → `/api/hatch/token`을 호출합니다.
    - `state/muse_session.json`, `state/muse_token.json`을 원자적으로 갱신합니다.
    - 토큰 값은 출력하지 않습니다.
-3. 예약 작업으로 3시간마다 실행: `refresh-muse-token.ps1`
+3. 예약 작업으로 10분마다 실행: `refresh-muse-token.ps1`
 
 주의:
 
@@ -221,7 +224,7 @@ $proj = 'C:\path\to\muse-mcp'
 $ps   = 'powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File'
 schtasks /Create /F /TN 'Muse MCP Server' /SC ONLOGON /TR "$ps `"$proj\start-muse-mcp.ps1`""
 schtasks /Create /F /TN 'Muse MCP Watchdog' /SC MINUTE /MO 5 /TR "$ps `"$proj\watchdog-muse-mcp.ps1`""
-schtasks /Create /F /TN 'Muse MCP Token Refresh' /SC HOURLY /MO 3 /TR "$ps `"$proj\refresh-muse-token.ps1`""
+schtasks /Create /F /TN 'Muse MCP Token Refresh' /SC MINUTE /MO 10 /TR "$ps `"$proj\refresh-muse-token.ps1`""
 ```
 
 ## 보안·개인정보
